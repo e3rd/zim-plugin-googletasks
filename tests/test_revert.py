@@ -102,3 +102,47 @@ def test_task_gone_from_server_is_not_reverted(gt):
 def test_network_error_is_reverted(gt):
     assert checked(gt, OSError("timed out")) is False
     assert checked(gt, gt.HttpError(types.SimpleNamespace(status=500), b"")) is False
+
+
+# --- a task not submitted from the dialog (do_response_cancel) ---
+
+TASK_TEXT = "[ ] Call Bob\nabout the roof"
+
+
+def test_task_not_submitted_goes_to_the_top_of_its_page(gt, monkeypatch):
+    journal = Page("Journal", ["Journal\n", "\n", "typed meanwhile\n"])
+    c = make_controller(gt, monkeypatch, Page("Home", ["Home\n"]), journal)
+    c.put_back_task("Journal", TASK_TEXT)
+    assert journal.parsed == f"Journal\n\n{TASK_TEXT}\ntyped meanwhile\n"
+
+
+def test_task_not_submitted_of_a_deleted_page_goes_to_the_import_page(gt, monkeypatch):
+    home = Page("Home", ["Home\n", "\n"])
+    c = make_controller(gt, monkeypatch, home, Page("Journal", [], exists=False))
+    c.put_back_task("Journal", TASK_TEXT)
+    assert home.parsed == f"Home\n\n{TASK_TEXT}\n"
+
+
+def _dialog(gt, shown, cut_from):
+    calls = []
+    buffer = types.SimpleNamespace(insert_parsetree_at_cursor=lambda tree: calls.append("cursor"))
+    pageview = types.SimpleNamespace(page=types.SimpleNamespace(name=shown),
+                                     textview=types.SimpleNamespace(get_buffer=lambda: buffer))
+    controller = types.SimpleNamespace(window=types.SimpleNamespace(pageview=pageview),
+                                       preferences={"include_start_date": False}, list_icon=lambda _: "✋",
+                                       get_task_text=lambda *_: TASK_TEXT,
+                                       put_back_task=lambda page, text: calls.append(("page", page)))
+    d = object.__new__(gt.GoogletasksNewTaskDialog)
+    d.controller, d.task, d.page_name, d.destroy = controller, {"title": "Call Bob"}, cut_from, lambda: None
+    d.do_response_cancel()
+    return calls
+
+
+def test_restored_at_the_cursor_while_its_page_is_shown(gt, monkeypatch):
+    monkeypatch.setattr(gt, "Parser", lambda: types.SimpleNamespace(parse=lambda text: text))
+    assert _dialog(gt, "Journal", "Journal") == ["cursor"]
+
+
+def test_restored_to_its_page_when_the_user_went_elsewhere(gt, monkeypatch):
+    monkeypatch.setattr(gt, "Parser", lambda: types.SimpleNamespace(parse=lambda text: text))
+    assert _dialog(gt, "Home", "Journal") == [("page", "Journal")]

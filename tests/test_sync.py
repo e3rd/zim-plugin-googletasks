@@ -56,7 +56,7 @@ def test_page_not_stored_when_nothing_changes(gt):
 
 class Request:
     def __init__(self, run):
-        self.execute = run
+        self.execute = lambda num_retries=0: run()
 
 
 class Batch:
@@ -66,7 +66,7 @@ class Batch:
     def add(self, request, request_id):
         self.requests.append((request_id, request))
 
-    def execute(self):
+    def execute(self, num_retries=0):
         if self.service.batch_error:
             raise self.service.batch_error
         self.service.batches.append([request_id for request_id, _r in self.requests])

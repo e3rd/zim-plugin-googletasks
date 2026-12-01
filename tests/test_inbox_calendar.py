@@ -17,7 +17,7 @@ class Request:
     def __init__(self, result=None, error=None):
         self.result, self.error = result, error
 
-    def execute(self):
+    def execute(self, num_retries=0):
         if self.error:
             raise self.error
         return self.result
@@ -36,7 +36,7 @@ class Batch:
         assert request_id == request.event_id
         self.requests.append(request)
 
-    def execute(self):
+    def execute(self, num_retries=0):
         self.calendar.batches.append([r.event_id for r in self.requests])
         for r in self.requests:
             self.callback(r.event_id, None, self.calendar.delete_errors.get(r.event_id))

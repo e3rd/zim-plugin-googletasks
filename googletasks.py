@@ -149,6 +149,10 @@ checkboxRe = re.compile(r'^\[[ *x<>]\] ')
 INVALID_DAY = "N/A"
 HTTP_TIMEOUT = 30
 "seconds; without it, a dead network would keep a job (and the jobs queued after it) waiting forever"
+RETRIES = 1
+"""execute(num_retries) of every request: once more (after a second or two) on a dropped connection (SSL EOF, reset),
+a timeout or a 5xx/429 answer. The retried request may have reached Google: an insert may then make a duplicate
+(accepted, rare). A batch request is not retried (BatchHttpRequest.execute has no num_retries)."""
 NETWORK_ERRORS = (httplib2.ServerNotFoundError, OSError, Error, client.Error)
 "no network, a timeout (OSError), an error answer of Google (of its API, or of its token endpoint – client.Error)"
 OFFLINE_ERRNOS = {errno.ENETUNREACH, errno.ENETDOWN, errno.EHOSTUNREACH}
@@ -943,6 +947,9 @@ class GoogletasksNewTaskDialog(Dialog):
         self.initial_list = 0
         self.task = task
         self.controller = controller
+        page = controller.window.pageview.page if controller and controller.window else None
+        self.page_name = page.name if page else None
+        "The page the task was cut from (send_as_task): a failed submit puts it back there, see do_response_cancel"
         super().__init__(*args, **kwargs)
 
     # noinspection PyArgumentList
@@ -1121,13 +1128,17 @@ class GoogletasksNewTaskDialog(Dialog):
         return True
 
     def do_response_cancel(self):
-        """ something failed, restore original text in the zim-page """
+        """ Cancelled, or the submit failed: restore the task text in the page it was cut from – at the cursor if the
+            page is still shown, else at the top of that page (the user has gone elsewhere while it was submitted). """
         text = self.controller.get_task_text(self.task, self.controller.preferences["include_start_date"],
                                              self.task.get("_list_id"),
                                              self.controller.list_icon(self.task.get("_list_id")))
         if text:
-            buffer = self.controller.window.pageview.textview.get_buffer()
-            buffer.insert_parsetree_at_cursor(Parser().parse(text))
+            pageview = self.controller.window.pageview
+            if self.page_name is None or pageview.page and pageview.page.name == self.page_name:
+                pageview.textview.get_buffer().insert_parsetree_at_cursor(Parser().parse(text))
+            else:
+                self.controller.put_back_task(self.page_name, text)
         self.destroy()
 
     def postpone(self, date):
@@ -1216,6 +1227,19 @@ class GoogletasksController:
             return
         self.info(message)
 
+    def put_back_task(self, page_name, text):
+        """ Put the `text` of a task not submitted back to the top of its page (after the first blank line, where new
+            tasks go), through the notebook as revert_bullet does – the page is not shown any more. """
+        page = self.notebook.get_page(ZimPath(page_name))
+        if not page.exists():  # deleted or moved meanwhile, not to be recreated
+            page = self._get_page()
+        try:
+            self._store_to_page(insert_after_first_blank_line(page.dump("wiki"), text + "\n"), page)
+        except NotebookOperationOngoing as e:
+            self.error(f"Notebook busy, cannot put the task back to the page {page.name}: {text}", e)
+            return
+        self.info(f"Task not submitted put back to the page {page.name}")
+
     @property
     def tasklists(self):
         """ [(title, icon)] of the task lists chosen in the preferences, the first one being primary """
@@ -1290,12 +1314,12 @@ class GoogletasksController:
                                                     info=f"Marking task ID {task_id} as {task['status']}")
             list_id = list_id or self.primary_list_id
             if bullet is CHECKED_BOX:  # small patch will be sufficient
-                service.tasks().patch(tasklist=list_id, task=task_id, body=task).execute()
+                service.tasks().patch(tasklist=list_id, task=task_id, body=task).execute(num_retries=RETRIES)
             else:  # we need to delete the automatically generated completed field, need to do a whole update
-                task = service.tasks().get(tasklist=list_id, task=task_id).execute()
+                task = service.tasks().get(tasklist=list_id, task=task_id).execute(num_retries=RETRIES)
                 task.pop("completed", None)
                 task["status"] = "needsAction"
-                service.tasks().update(tasklist=list_id, task=task_id, body=task).execute()
+                service.tasks().update(tasklist=list_id, task=task_id, body=task).execute(num_retries=RETRIES)
         except Exception as e:  # LookupError: unknown list
             if isinstance(e, HttpError) and e.resp.status in (404, 410):  # deleted on the server, nothing to revert to
                 self.error(f"Task {task_id} is not on the server any more", e)
@@ -1325,11 +1349,12 @@ class GoogletasksController:
             target = task.get("_target_list_id") or source
             if "id" in task:
                 if target != source:
-                    service.tasks().move(tasklist=source, task=task["id"], destinationTasklist=target).execute()
-                service.tasks().patch(tasklist=target, task=task["id"], body=body).execute()
+                    service.tasks().move(tasklist=source, task=task["id"], destinationTasklist=target) \
+                        .execute(num_retries=RETRIES)
+                service.tasks().patch(tasklist=target, task=task["id"], body=body).execute(num_retries=RETRIES)
                 self.info("Task '{}' updated.".format(task["title"]))
             else:
-                service.tasks().insert(tasklist=target, body=body).execute()
+                service.tasks().insert(tasklist=target, body=body).execute(num_retries=RETRIES)
                 self.info("Task '{}' created.".format(task["title"]))
         except LookupError as e:
             self.error("Cannot submit the task", e)
@@ -1446,7 +1471,7 @@ class GoogletasksController:
                                                showAssigned=self.preferences["include_assigned"],
                                                pageToken=page_token,
                                                **due
-                                               ).execute()
+                                               ).execute(num_retries=RETRIES)
                 items.extend(results.get('items', []))
                 page_token = results.get('nextPageToken')
                 if not page_token:
@@ -1726,7 +1751,7 @@ class GoogletasksController:
             events, token = [], None
             while True:
                 response = calendar.events().list(calendarId=calendar_id, pageToken=token,
-                                                  maxResults=2500).execute()
+                                                  maxResults=2500).execute(num_retries=RETRIES)
                 events += response.get("items", [])
                 token = response.get("nextPageToken")
                 if not token:
@@ -1786,7 +1811,8 @@ class GoogletasksController:
                     body = {"title": title, **({"notes": notes} if notes else {})}
                     if due:
                         body["due"] = f"{due}T00:00:00.000Z"
-                    task = made[event["id"]] = service.tasks().insert(tasklist=list_id, body=body).execute()
+                    task = made[event["id"]] = service.tasks().insert(tasklist=list_id, body=body) \
+                        .execute(num_retries=RETRIES)
                 if imported and due > today:
                     passed.append(event)
                 elif not task.get("in_page"):  # with the date, even when the dates are not included, it may be past
@@ -1848,13 +1874,13 @@ class GoogletasksController:
         calendar_id = (self.preferences["inbox_calendar"] or "").strip()
         if calendar_id:
             try:
-                calendar.calendars().get(calendarId=calendar_id).execute()
+                calendar.calendars().get(calendarId=calendar_id).execute(num_retries=RETRIES)
                 return calendar_id
             except NETWORK_ERRORS as e:
                 self.info(f"The inbox calendar set is not accessible, creating a new one: {e}")
         try:
-            calendar_id = calendar.calendars().insert(body={"summary": INBOX_CALENDAR_TITLE,
-                                                            "description": INBOX_CALENDAR_DESCRIPTION}).execute()["id"]
+            body = {"summary": INBOX_CALENDAR_TITLE, "description": INBOX_CALENDAR_DESCRIPTION}
+            calendar_id = calendar.calendars().insert(body=body).execute(num_retries=RETRIES)["id"]
         except (*NETWORK_ERRORS, KeyError) as e:
             self.error("Cannot create the inbox calendar", e, fatal=True)
             return None
@@ -1974,7 +2000,7 @@ class GoogletasksController:
                     # showAssigned: the page may hold assigned ones whatever include_assigned is now
                     results = service.tasks().list(tasklist=list_id, updatedMin=updated_min, showCompleted=True,
                                                    showHidden=True, showAssigned=True, maxResults=100,
-                                                   pageToken=page_token).execute()
+                                                   pageToken=page_token).execute(num_retries=RETRIES)
                     statuses.update((task["id"], task.get("status") == "completed")
                                     for task in results.get("items", []) if task.get("id") in before)
                     page_token = results.get("nextPageToken")
@@ -2050,8 +2076,8 @@ class GoogletasksController:
         self.cache.load()
         service = self.api.get_service(info="Refreshing task lists")
         try:
-            results = service.tasklists().list().execute()
-            default_id = service.tasklists().get(tasklist=DEFAULT_LIST).execute()["id"]
+            results = service.tasklists().list().execute(num_retries=RETRIES)
+            default_id = service.tasklists().get(tasklist=DEFAULT_LIST).execute(num_retries=RETRIES)["id"]
         except NETWORK_ERRORS as e:
             self.error("Cannot refresh task lists", e)
             return False

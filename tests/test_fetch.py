@@ -87,7 +87,7 @@ class FakeService:
         result = {"items": pages[i]} if pages else {}
         if i + 1 < len(pages):
             result["nextPageToken"] = str(i + 1)
-        return type("Request", (), {"execute": lambda _self: result})()
+        return type("Request", (), {"execute": lambda _self, num_retries=0: result})()
 
 
 def make_controller(gt, monkeypatch, items, cache, page_lines=("Home\n", "\n", "existing\n"),
