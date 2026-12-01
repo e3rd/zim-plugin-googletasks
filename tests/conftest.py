@@ -63,7 +63,14 @@ def load_plugin_module(tmp_path, monkeypatch):
     _module("googleapiclient")
     _module("googleapiclient.discovery", build=None)
     _module("googleapiclient.errors", Error=GoogleError, HttpError=HttpError)
-    _module("oauth2client", client=None, tools=None)
+    class OAuthError(Exception):
+        pass
+
+    class HttpAccessTokenRefreshError(OAuthError):
+        pass
+
+    oauth_client = types.SimpleNamespace(Error=OAuthError, HttpAccessTokenRefreshError=HttpAccessTokenRefreshError)
+    _module("oauth2client", client=oauth_client, tools=None)
     _module("oauth2client.file", Storage=_Anything)
 
     _module("zim")

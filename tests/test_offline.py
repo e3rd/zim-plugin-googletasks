@@ -60,7 +60,7 @@ def test_gui_offline_opens_no_dialog_unless_the_user_just_acted(gt, dialogs):
     c.error("Cannot read the task list", TimeoutError("timed out"), fatal=True)
     assert dialogs == []
     c.error("Cannot un/check the task", TimeoutError("timed out"), quiet_offline=False)
-    assert dialogs == [("Google Tasks: Cannot un/check the task", "timed out")]
+    assert dialogs == [("Google Tasks", "Cannot un/check the task: timed out")]
 
 
 def test_no_second_dialog_while_one_is_open(gt, monkeypatch):
@@ -78,7 +78,7 @@ def test_no_second_dialog_while_one_is_open(gt, monkeypatch):
     monkeypatch.setattr(gt, "ErrorDialog", Dialog)
     c.error("First")
     c.error("Third")
-    assert [e[0] for e in shown] == ["Google Tasks: First", "Google Tasks: Third"]
+    assert [e[1] for e in shown] == ["First", "Third"]
 
 
 def test_offline_import_stops_at_the_first_list(gt, monkeypatch):

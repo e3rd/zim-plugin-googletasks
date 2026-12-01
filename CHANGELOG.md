@@ -1,3 +1,7 @@
+# Unreleased
+* fix: credentials flagged invalid after a single failed token refresh (oauth2client stores the flag after any error answer, even a transient one) were taken for missing for good – "Inbox calendar not accessible – run … Create inbox calendar again", or a new OAuth flow in the browser; they are refreshed once now and stay missing only if Google says they were revoked
+* fix: error dialogs show the whole message (it was cut off in the dialog's title line)
+
 # 1.3.2 (2026-11-18)
 * enh: working offline no longer piles up error dialogs: no connection is not reported as an error, the window title shows `⚠ Google Tasks offline` until Google answers again; without network the import and sync do not even try, with the network down they stop at the first request; a headless run (cron) offline exits with 0, quietly; at most one error dialog is open at a time
 * fix: `Import new tasks on Zim startup` unchecked in the notebook properties was ignored, the import ran anyway

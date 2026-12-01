@@ -1,3 +1,5 @@
+import pytest
+
 def make(gt, window=None):
     controller = object.__new__(gt.GoogletasksController)
     controller.window = window
@@ -35,7 +37,7 @@ def test_gui_fatal_or_no_statusbar_opens_dialog(gt, monkeypatch):
     make(gt, object()).error("No bar")
     statusbar = type("S", (), {"push": lambda self, i, t: None})()
     make(gt, type("W", (), {"statusbar": statusbar})()).error("Fatal", RuntimeError("x"), fatal=True)
-    assert shown == [("Google Tasks: No bar", ""), ("Google Tasks: Fatal", "x")]
+    assert shown == [("Google Tasks", "No bar"), ("Google Tasks", "Fatal: x")]
 
 
 def http_error(gt, status, body):
@@ -65,3 +67,39 @@ def test_other_errors_are_kept(gt):
     assert gt.disabled_api_message(http_error(gt, 403, denied)) is None
     assert gt.disabled_api_message(http_error(gt, 500, '{"error": {"reason": "SERVICE_DISABLED"}}')) is None
     assert gt.disabled_api_message(ValueError("x")) is None
+
+
+class Credentials:
+    """ Stored credentials flagged invalid, whose refresh answers `answer` (None = success) """
+
+    def __init__(self, answer=None):
+        self.invalid, self.refresh_token, self.answer = True, "refresh", answer
+
+    def refresh(self, _http):
+        if self.answer:
+            raise self.answer
+        self.invalid = False  # oauth2client stores them valid again
+
+
+def get_credentials(gt, monkeypatch, credentials):
+    monkeypatch.setattr(gt, "Storage", lambda path: type("S", (), {"get": lambda self: credentials})())
+    api = gt.GoogleApi(type("C", (), {"info": lambda self, text: None})())
+    return api.get_credentials("path", "scope", claim=False)
+
+
+def test_credentials_flagged_invalid_after_a_transient_refresh_error_are_revived(gt, monkeypatch):
+    credentials = Credentials()
+    assert get_credentials(gt, monkeypatch, credentials) is credentials
+    assert not credentials.invalid
+
+
+def test_revoked_credentials_are_missing(gt, monkeypatch):
+    revoked = gt.client.HttpAccessTokenRefreshError("invalid_grant: Token has been expired or revoked.")
+    assert get_credentials(gt, monkeypatch, Credentials(revoked)) is None
+
+
+def test_other_refresh_error_is_raised_to_be_reported_and_retried_next_time(gt, monkeypatch):
+    error = gt.client.HttpAccessTokenRefreshError("internal_failure")
+    with pytest.raises(gt.client.HttpAccessTokenRefreshError):
+        get_credentials(gt, monkeypatch, Credentials(error))
+    assert isinstance(error, gt.NETWORK_ERRORS)  # reported by error(), as any error answer of Google

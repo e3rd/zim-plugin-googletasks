@@ -149,8 +149,8 @@ checkboxRe = re.compile(r'^\[[ *x<>]\] ')
 INVALID_DAY = "N/A"
 HTTP_TIMEOUT = 30
 "seconds; without it, a dead network would keep a job (and the jobs queued after it) waiting forever"
-NETWORK_ERRORS = (httplib2.ServerNotFoundError, OSError, Error)
-"no network, a timeout (OSError), an error answer of Google"
+NETWORK_ERRORS = (httplib2.ServerNotFoundError, OSError, Error, client.Error)
+"no network, a timeout (OSError), an error answer of Google (of its API, or of its token endpoint – client.Error)"
 OFFLINE_ERRNOS = {errno.ENETUNREACH, errno.ENETDOWN, errno.EHOSTUNREACH}
 API_VERSIONS = {"tasks": "v1", "calendar": "v3"}
 TASKS_MISSING = "Google Tasks access not granted yet – add a task from Zim once to grant it"
@@ -456,6 +456,8 @@ class GoogleApi:
             (if `claim`, else None is returned). """
         store = Storage(credential_path)
         credentials = store.get()
+        if credentials and credentials.invalid and credentials.refresh_token:
+            credentials = self._revive(credentials)
         if not credentials or credentials.invalid:
             if not claim:
                 return None
@@ -466,6 +468,20 @@ class GoogleApi:
             credentials = tools.run_flow(flow, store)
             self.controller.info('Storing credentials to ' + credential_path)
             sys.argv = argv
+        return credentials
+
+    def _revive(self, credentials):
+        """ Credentials stored as `invalid` may well be valid. oauth2client stores the flag after *any* error answer
+            of a token refresh, a transient one too, and never clears it on its own – the plugin then took them
+            for missing for good ("run Create inbox calendar again", or the OAuth flow in the browser).
+            Refresh them once: success stores them valid again; `invalid_grant` (revoked, expired) leaves them
+            invalid; any other error (network, a transient one of Google) is raised, the next run tries again. """
+        try:
+            credentials.refresh(OnlineHttp(self.controller, timeout=HTTP_TIMEOUT))
+        except client.HttpAccessTokenRefreshError as e:
+            if "invalid_grant" not in str(e):
+                raise
+            self.controller.info(f"Stored credentials revoked: {e}")
         return credentials
 
 
@@ -1379,7 +1395,8 @@ class GoogletasksController:
         elif ErrorDialog and not self.dialog_open:
             self.dialog_open = True  # the dialog runs its own loop, where the next job may report again
             try:
-                ErrorDialog(self.window, ("Google Tasks: " + str(msg), str(exc) if exc else "")).run()
+                # the primary text is ellipsized by Zim, the secondary one wraps: the message goes there in full
+                ErrorDialog(self.window, ("Google Tasks", text)).run()
             finally:
                 self.dialog_open = False
 
