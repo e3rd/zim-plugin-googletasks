@@ -13,6 +13,9 @@ def test_startup_import_follows_the_notebook_property(gt, monkeypatch, startup_c
         def import_and_sync(self):
             imports.append(True)
 
+        def restore_pending_tasks(self):
+            pass
+
     class Plugin:
         preferences = {"startup_check": not startup_check}
 

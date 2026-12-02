@@ -2,6 +2,7 @@
 * fix: credentials flagged invalid after a single failed token refresh (oauth2client stores the flag after any error answer, even a transient one) were taken for missing for good – "Inbox calendar not accessible – run … Create inbox calendar again", or a new OAuth flow in the browser; they are refreshed once now and stay missing only if Google says they were revoked
 * enh: a request failing on a dropped connection (`SSL: UNEXPECTED_EOF_WHILE_READING`, reset), a timeout or a 5xx answer of Google is retried once before it is reported
 * fix: a task not submitted from the task dialog (network error) was put back at the cursor even if the user had gone to another page meanwhile; it goes to the top of its own page now
+* fix: a task cut into the task dialog (Ctrl+Alt+Shift+G) was lost if Zim ended (power cut, crash) before it got to the server – the page was autosaved without it meanwhile; it is journaled on disk until safe and put back to the top of its page at the next start (it may come twice if the submit was done just before)
 * fix: error dialogs show the whole message (it was cut off in the dialog's title line)
 
 # 1.3.2 (2026-11-18)

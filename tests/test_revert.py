@@ -123,26 +123,44 @@ def test_task_not_submitted_of_a_deleted_page_goes_to_the_import_page(gt, monkey
     assert home.parsed == f"Home\n\n{TASK_TEXT}\n"
 
 
-def _dialog(gt, shown, cut_from):
+def _dialog(gt, shown, cut_from, saved=True, stored=True):
     calls = []
     buffer = types.SimpleNamespace(insert_parsetree_at_cursor=lambda tree: calls.append("cursor"))
-    pageview = types.SimpleNamespace(page=types.SimpleNamespace(name=shown),
+    page = types.SimpleNamespace(name=shown, modified=False)
+
+    def save_changes():
+        calls.append("saved")
+        page.modified = not saved
+
+    pageview = types.SimpleNamespace(page=page, save_changes=save_changes,
                                      textview=types.SimpleNamespace(get_buffer=lambda: buffer))
+
+    def put_back_task(page_name, text):
+        calls.append(("page", page_name))
+        return stored
+
     controller = types.SimpleNamespace(window=types.SimpleNamespace(pageview=pageview),
                                        preferences={"include_start_date": False}, list_icon=lambda _: "✋",
-                                       get_task_text=lambda *_: TASK_TEXT,
-                                       put_back_task=lambda page, text: calls.append(("page", page)))
+                                       get_task_text=lambda *_: TASK_TEXT, put_back_task=put_back_task,
+                                       pending=types.SimpleNamespace(remove=lambda key: calls.append(("done", key))))
     d = object.__new__(gt.GoogletasksNewTaskDialog)
-    d.controller, d.task, d.page_name, d.destroy = controller, {"title": "Call Bob"}, cut_from, lambda: None
+    d.controller, d.page_name, d.destroy = controller, cut_from, lambda: None
+    d.task = {"title": "Call Bob", "_pending": "k1"}
     d.do_response_cancel()
     return calls
 
 
 def test_restored_at_the_cursor_while_its_page_is_shown(gt, monkeypatch):
     monkeypatch.setattr(gt, "Parser", lambda: types.SimpleNamespace(parse=lambda text: text))
-    assert _dialog(gt, "Journal", "Journal") == ["cursor"]
+    assert _dialog(gt, "Journal", "Journal") == ["cursor", "saved", ("done", "k1")]
+
+
+def test_restored_at_the_cursor_but_not_saved_stays_journaled(gt, monkeypatch):
+    monkeypatch.setattr(gt, "Parser", lambda: types.SimpleNamespace(parse=lambda text: text))
+    assert _dialog(gt, "Journal", "Journal", saved=False) == ["cursor", "saved"]
 
 
 def test_restored_to_its_page_when_the_user_went_elsewhere(gt, monkeypatch):
     monkeypatch.setattr(gt, "Parser", lambda: types.SimpleNamespace(parse=lambda text: text))
-    assert _dialog(gt, "Home", "Journal") == [("page", "Journal")]
+    assert _dialog(gt, "Home", "Journal") == [("page", "Journal"), ("done", "k1")]
+    assert _dialog(gt, "Home", "Journal", stored=False) == [("page", "Journal")]

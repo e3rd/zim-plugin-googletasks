@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger('zim.plugins.googletasks')
 CACHE_FILE = "googletasks.cache"
 CACHE_SCHEMA_VERSION = 1
+PENDING_FILE = "googletasks.pending"
 WORKDIR = str(XDG_DATA_HOME.folder(('zim', 'plugins')))
 BUNDLED_CLIENT_SECRET_FILE = os.path.join(WORKDIR, 'googletasks_client_id.json')
 CLIENT_SECRET_ENV = 'GOOGLETASKS_CLIENT_SECRET_FILE'
@@ -718,6 +719,7 @@ class GoogletasksWindow(MainWindowExtension):
         )
         MainWindowExtension.__init__(self, plugin, window)  # super(WindowExtension, self).__init__(*args, **kwargs)
 
+        controller.restore_pending_tasks()
         if controller.preferences['startup_check']:  # of the notebook, not the global default of the plugin
             controller.import_and_sync()
 
@@ -848,6 +850,9 @@ class GoogletasksWindow(MainWindowExtension):
 
         if buffer.get_selection_bounds():  # a task is selected
             task = self.controller.read_task_from_selection(buffer)
+            page = self.window.pageview.page
+            if page:  # journaled until safe, before Zim autosaves the page without it (the main loop is ours now)
+                task["_pending"] = self.controller.pending.add(page.name, task["_markup"])
             self.add_new_task(task=task)
 
     @action(_('_Add new task...'))  # T: menu item
@@ -1123,8 +1128,14 @@ class GoogletasksNewTaskDialog(Dialog):
             return False
         self._load_task()
         self.destroy()  # immediately close (so that we wont hit Ok twice)
-        self.controller.background(lambda: self.controller.submit_task(task=self.task)
-                                   or on_main(self.do_response_cancel))
+
+        def submit():
+            if self.controller.submit_task(task=self.task):
+                self.controller.pending.remove(self.task.get("_pending"))
+            else:
+                on_main(self.do_response_cancel)
+
+        self.controller.background(submit)
         return True
 
     def do_response_cancel(self):
@@ -1133,12 +1144,23 @@ class GoogletasksNewTaskDialog(Dialog):
         text = self.controller.get_task_text(self.task, self.controller.preferences["include_start_date"],
                                              self.task.get("_list_id"),
                                              self.controller.list_icon(self.task.get("_list_id")))
+        safe = True
         if text:
             pageview = self.controller.window.pageview
             if self.page_name is None or pageview.page and pageview.page.name == self.page_name:
                 pageview.textview.get_buffer().insert_parsetree_at_cursor(Parser().parse(text))
+                try:  # now, not by the autosave in 15 s: the journal entry is dropped
+                    pageview.save_changes()
+                    safe = not pageview.page.modified  # a failure is reported by Zim's own dialog
+                except Exception as e:
+                    safe = False
+                    logger.warning("Cannot save the page with the task put back: %s", e)
+                if not safe:  # kept journaled, put back (once more) at the next start
+                    logger.warning("Task put back not saved, it stays journaled: %s", text)
             else:
-                self.controller.put_back_task(self.page_name, text)
+                safe = self.controller.put_back_task(self.page_name, text)
+        if safe:
+            self.controller.pending.remove(self.task.get("_pending"))
         self.destroy()
 
     def postpone(self, date):
@@ -1168,6 +1190,7 @@ class GoogletasksController:
         self.notebook.plugin_googletasks = self
 
         self.cache = Cache(Path(str(self.notebook.cache_dir), CACHE_FILE)).load()
+        self.pending = PendingTasks(Path(str(self.notebook.cache_dir), PENDING_FILE))
         self.api = GoogleApi(self)
         self.failed = False
         "True once error() was called; the headless command turns it into a non-zero exit code"
@@ -1227,9 +1250,10 @@ class GoogletasksController:
             return
         self.info(message)
 
-    def put_back_task(self, page_name, text):
+    def put_back_task(self, page_name, text, message="Task not submitted put back"):
         """ Put the `text` of a task not submitted back to the top of its page (after the first blank line, where new
-            tasks go), through the notebook as revert_bullet does – the page is not shown any more. """
+            tasks go), through the notebook as revert_bullet does – the page is not shown any more.
+            :return: True if it is stored in the page. """
         page = self.notebook.get_page(ZimPath(page_name))
         if not page.exists():  # deleted or moved meanwhile, not to be recreated
             page = self._get_page()
@@ -1237,8 +1261,20 @@ class GoogletasksController:
             self._store_to_page(insert_after_first_blank_line(page.dump("wiki"), text + "\n"), page)
         except NotebookOperationOngoing as e:
             self.error(f"Notebook busy, cannot put the task back to the page {page.name}: {text}", e)
-            return
-        self.info(f"Task not submitted put back to the page {page.name}")
+            return False
+        self.info(f"{message} to the page {page.name}: {text}")
+        return True
+
+    def restore_pending_tasks(self):
+        """ Queue putting back the tasks cut by send_as_task and lost by a crash or a power cut before they got
+            to the server (see PendingTasks). Not knowing whether the submit was done, a task may come twice. """
+        def restore():
+            for key, entry in self.pending.left().items():
+                if self.put_back_task(entry["page"], entry["text"], "Task cut and maybe not submitted (Zim ended)"
+                                                                     " put back"):
+                    self.pending.remove(key)
+
+        self.background(lambda: on_main(restore), "restore")
 
     @property
     def tasklists(self):
@@ -1608,6 +1644,7 @@ class GoogletasksController:
         task["title"] = sourceLinkRe.sub("", task["title"]).strip()
         task["notes"] = "".join(lines[1:])
 
+        task["_markup"] = "".join(lines).rstrip("\n")
         buffer.delete(*buffer.get_selection_bounds())  # cuts the task
         return task
 
@@ -2208,6 +2245,74 @@ class Cache:
 
     def last_time(self):
         return self.last_fetched
+
+
+class PendingTasks:
+    """ Journal of the tasks cut from a page (send_as_task) and not back in a page or on the server yet:
+        {key: {"page": page name, "text": wiki markup cut}}. Until the dialog is answered and the submit done,
+        the task lives in memory only, while Zim autosaves the page without it – a power cut would lose it.
+        Synced to disk (fsync) on every change; an entry left by a crash is put back to its page at startup
+        (GoogletasksController.restore_pending_tasks). Its own small file, not the Cache: it is written from
+        the main thread while the worker may hold the cache loaded. """
+
+    lock = threading.Lock()
+    active = set()
+    "keys of the dialogs and submits running in this process, not to be restored"
+
+    def __init__(self, path: Path):
+        self._path = path
+
+    def _read(self):
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            logger.warning("Cannot read pending tasks %s: %s", self._path, e)
+            return {}
+        return {k: v for k, v in data.items() if isinstance(v, dict) and isinstance(v.get("page"), str)
+                and isinstance(v.get("text"), str)} if isinstance(data, dict) else {}
+
+    def _write(self, data):
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=1, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(self._path)
+        try:  # the rename itself survives a power cut once the directory is synced
+            fd = os.open(self._path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def add(self, page_name, text):
+        """ Journal the `text` cut from the page, return its key (active in this process). """
+        key = f"{time():.6f}-{os.getpid()}-{threading.get_ident()}"
+        with self.lock:
+            data = self._read()
+            data[key] = {"page": page_name, "text": text}
+            self._write(data)
+            self.active.add(key)
+        return key
+
+    def remove(self, key):
+        """ The task is safe (back in a page on disk, or on the server). """
+        if not key:
+            return
+        with self.lock:
+            data = self._read()
+            if data.pop(key, None) is not None:
+                self._write(data)
+            self.active.discard(key)
+
+    def left(self):
+        """ {key: entry} of the tasks journaled by a process gone (a crash, a power cut) """
+        with self.lock:
+            return {k: v for k, v in self._read().items() if k not in self.active}
 
 
 # initial check
