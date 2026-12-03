@@ -1,4 +1,4 @@
-# Unreleased
+# 1.3.3 (2026-12-03)
 * enh: a task from the task dialog that cannot be sent (offline, a timeout, a 5xx answer of Google) is no longer put back to the page: it waits in a queue (on disk, across restarts too) and is sent at the next import, when Google answers again, or by `Send now`; the window title shows how many wait (`📤 2`); `Tools / Google Tasks / Queued tasks…` lists them and puts the chosen ones back to the top of their pages (when you expect to be offline for long); a task Google refuses for good (e.g. deleted there) still goes back to the page with an error
 * fix: updating a task from the dialog no longer sends its status – a task completed elsewhere meanwhile is not reopened
 * fix: credentials flagged invalid after a single failed token refresh (oauth2client stores the flag after any error answer, even a transient one) were taken for missing for good – "Inbox calendar not accessible – run … Create inbox calendar again", or a new OAuth flow in the browser; they are refreshed once now and stay missing only if Google says they were revoked
