@@ -163,6 +163,9 @@ BUSY_SUFFIX = " ⟳ Google Tasks"
 "appended to the window title while the jobs talking to Google run"
 OFFLINE_SUFFIX = " ⚠ Google Tasks offline"
 "appended to the window title since a request failed for no connection, until one succeeds"
+QUEUED_SUFFIX = " 📤 {}"
+"appended to the window title while tasks from the dialog wait in the queue to be sent (see submit_queued)"
+queuedSuffixRe = re.compile(r" 📤 \d+")
 INBOX_ICON = "📥"
 "marks the plain Zim tasks imported from the inbox calendar"
 INBOX_CALENDAR_TITLE = "Zim inbox"
@@ -529,6 +532,16 @@ def is_offline_error(exc):
     return False
 
 
+def is_transient_error(exc):
+    """ True if trying again later may help: no connection (is_offline_error), a dropped one or a timeout (OSError),
+        an error of the token endpoint (but a revoked grant), a 5xx/429 answer of Google. """
+    if isinstance(exc, HttpError):
+        return exc.resp.status >= 500 or exc.resp.status == 429
+    if isinstance(exc, client.Error):
+        return "invalid_grant" not in str(exc)
+    return is_offline_error(exc) or isinstance(exc, (httplib2.ServerNotFoundError, OSError))
+
+
 def network_available():
     """ False if the system knows it has no network (no default route), so that there is no point asking Google.
         True if it cannot tell. """
@@ -584,8 +597,9 @@ class Worker:
     One at a time, in order: they share the cache and the page, and a checkbox ticked during
     an import must not overtake it. A named job (an import) is not queued again while it is queued or running.
     While there are jobs, the window title gets BUSY_SUFFIX (Zim 0.75 has no status bar), while offline
-    OFFLINE_SUFFIX; when Zim rewrites the title (another page opened – also the very first one, after
-    the startup import has been queued), the suffixes are put back.
+    OFFLINE_SUFFIX, while tasks wait in the queue QUEUED_SUFFIX with their number; when Zim rewrites the title
+    (another page opened – also the very first one, after the startup import has been queued), the suffixes
+    are put back.
     """
 
     def __init__(self, window, on_error):
@@ -599,8 +613,10 @@ class Worker:
         self.names = set()
         self.offline = False
         "shown in the title, see GoogletasksController.set_offline"
+        self.queued = 0
+        "number of the tasks waiting in the queue, shown in the title, see GoogletasksController.show_queued"
         if hasattr(window, "connect"):
-            window.connect("notify::title", lambda *_: (self.count or self.offline) and self._title())
+            window.connect("notify::title", lambda *_: (self.count or self.offline or self.queued) and self._title())
 
     def submit(self, job, name=None):
         """ Queue the job. Returns False if a job of this name is queued or running already. """
@@ -644,10 +660,16 @@ class Worker:
         self.offline = offline
         self._title()
 
+    def set_queued(self, number):
+        self.queued = number
+        self._title()
+
     def _title(self):
         try:
             current = self.window.get_title() or ""
-            title = current.replace(BUSY_SUFFIX, "").replace(OFFLINE_SUFFIX, "")
+            title = queuedSuffixRe.sub("", current.replace(BUSY_SUFFIX, "").replace(OFFLINE_SUFFIX, ""))
+            if self.queued:
+                title += QUEUED_SUFFIX.format(self.queued)
             if self.offline:
                 title += OFFLINE_SUFFIX
             if self.count:
@@ -759,6 +781,7 @@ class GoogletasksWindow(MainWindowExtension):
                                     <menuitem action='sync_status'/>
                                     <menuitem action='send_as_task'/>
                                     <menuitem action='add_new_task'/>
+                                    <menuitem action='queued_tasks'/>
                                     <menuitem action='import_history'/>
                                     <menuitem action='create_inbox_calendar'/>
                                     ''' + "\n".join(permissions) + '''
@@ -866,6 +889,51 @@ class GoogletasksWindow(MainWindowExtension):
                                  controller=self.controller,
                                  defaultwindowsize=(300, -1)) \
             .setup()
+
+    @action(_('_Queued tasks...'))  # T: menu item
+    def queued_tasks(self):
+        """ The tasks waiting to be sent (see PendingTasks): to put back to their pages, or to send now. """
+        dialog = Gtk.Dialog(title=_("Queued Google tasks"), transient_for=self.window, modal=True)
+        dialog.add_buttons(_("_Put back to the page"), 1, _("_Send now"), 2, _("_Close"), Gtk.ResponseType.CLOSE)
+        dialog.set_default_size(600, 300)
+        label = Gtk.Label(wrap=True, xalign=0)
+        store = Gtk.ListStore(str, str, str, str, str)  # key, task, due, page, why not sent
+        view = Gtk.TreeView(model=store)
+        for i, name in enumerate((_("Task"), _("Due"), _("Page"), _("Not sent because")), 1):
+            view.append_column(Gtk.TreeViewColumn(name, Gtk.CellRendererText(), text=i))
+        view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        scrolled = Gtk.ScrolledWindow(vexpand=True)
+        scrolled.add(view)
+        box = dialog.get_content_area()
+        box.pack_start(label, False, False, 6)
+        box.pack_start(scrolled, True, True, 0)
+
+        def fill(note=""):
+            store.clear()
+            for key, entry in self.controller.pending.waiting().items():
+                task = entry.get("task")
+                store.append([key, task.get("title", "") if task else entry["text"].split("\n", 1)[0],
+                              (task or {}).get("due", "")[:10], entry["page"],
+                              entry.get("error", "") if task else _("not sent, to be put back")])
+            label.set_text(note or (_("They are sent as soon as Google can be reached. Expecting to be offline"
+                                      " for long, put them back to the top of their pages.") if len(store)
+                                    else _("No task waits to be sent.")))
+
+        fill()
+        dialog.show_all()
+        while True:
+            response = dialog.run()
+            if response == 1:
+                model, paths = view.get_selection().get_selected_rows()
+                failed = self.controller.put_back_queued([model[path][0] for path in paths])
+                fill(_("{} of them not put back – being sent right now, or the notebook busy.").format(failed)
+                     if failed else "")
+            elif response == 2:
+                self.controller.submit_queued()
+                break
+            else:
+                break
+        dialog.destroy()
 
     @action(_('_Claim read only access'))  # T: menu item
     def permission_readonly(self):
@@ -1128,22 +1196,20 @@ class GoogletasksNewTaskDialog(Dialog):
             return False
         self._load_task()
         self.destroy()  # immediately close (so that we wont hit Ok twice)
-
-        def submit():
-            if self.controller.submit_task(task=self.task):
-                self.controller.pending.remove(self.task.get("_pending"))
-            else:
-                on_main(self.do_response_cancel)
-
-        self.controller.background(submit)
+        self.controller.queue_task(self.task, self.page_name, self.task_text())
         return True
 
-    def do_response_cancel(self):
-        """ Cancelled, or the submit failed: restore the task text in the page it was cut from – at the cursor if the
-            page is still shown, else at the top of that page (the user has gone elsewhere while it was submitted). """
-        text = self.controller.get_task_text(self.task, self.controller.preferences["include_start_date"],
+    def task_text(self):
+        """ Wiki markup of the task (as edited), to put it back to the page. """
+        return self.controller.get_task_text(self.task, self.controller.preferences["include_start_date"],
                                              self.task.get("_list_id"),
-                                             self.controller.list_icon(self.task.get("_list_id")))
+                                             self.controller.list_icon(self.task.get("_list_id"))) \
+            or self.task.get("_markup", "")
+
+    def do_response_cancel(self):
+        """ Cancelled: restore the task text in the page it was cut from – at the cursor if the page is still shown,
+            else at the top of that page. """
+        text = self.task_text()
         safe = True
         if text:
             pageview = self.controller.window.pageview
@@ -1266,15 +1332,17 @@ class GoogletasksController:
         return True
 
     def restore_pending_tasks(self):
-        """ Queue putting back the tasks cut by send_as_task and lost by a crash or a power cut before they got
-            to the server (see PendingTasks). Not knowing whether the submit was done, a task may come twice. """
+        """ Queue putting back the tasks cut by send_as_task and lost by a crash or a power cut before their dialog
+            was confirmed (see PendingTasks), then sending the queued ones. """
         def restore():
             for key, entry in self.pending.left().items():
                 if self.put_back_task(entry["page"], entry["text"], "Task cut and maybe not submitted (Zim ended)"
                                                                      " put back"):
                     self.pending.remove(key)
+            self.show_queued()
 
         self.background(lambda: on_main(restore), "restore")
+        self.submit_queued()
 
     @property
     def tasklists(self):
@@ -1365,40 +1433,109 @@ class GoogletasksController:
         self.info(f'Marked as {task["status"]}')
         return True
 
-    def submit_task(self, task=None):
-        """ Upload task to Google server
+    def submit_task(self, task, claim=False):
+        """ Upload the task to Google. Raises what fails (see submit_queued).
         :param task: Besides the Google fields, `_list_id` is the list an existing task lives in
             (None for the links written before multiple lists were supported) and `_target_list_id`
             the list the task should go to (if differs, an existing task is moved there).
+        :param claim: Run the OAuth flow if write access is not granted yet.
         """
-        if task is None:
-            task = {}
         if "due" not in task:  # fallback - default is to postpone the task by a day
             task["due"] = self.get_time(add_days=1, mode="morning")
-        body = {k: v for k, v in task.items() if not k.startswith("_")}
+        # Not the status: the dialog does not change it, and a task that waited in the queue may have been completed
+        # elsewhere meanwhile – the patch would open it again.
+        body = {k: v for k, v in task.items() if not k.startswith("_") and k != "status"}
+        service = self.api.get_service(write_access=True, info=f"Submitting task {task.get('title')}", claim=claim)
+        source = task.get("_list_id") or self.primary_list_id
+        target = task.get("_target_list_id") or source
+        if "id" in task:
+            if target != source:
+                service.tasks().move(tasklist=source, task=task["id"], destinationTasklist=target) \
+                    .execute(num_retries=RETRIES)
+            service.tasks().patch(tasklist=target, task=task["id"], body=body).execute(num_retries=RETRIES)
+            self.info("Task '{}' updated.".format(task["title"]))
+        else:
+            service.tasks().insert(tasklist=target, body=body).execute(num_retries=RETRIES)
+            self.info("Task '{}' created.".format(task["title"]))
 
-        service = self.api.get_service(write_access=True, info=f"Submitting task {task.get('title')}")
+    def queue_task(self, task, page_name, text):
+        """ The dialog is confirmed (main thread): queue the task (see PendingTasks) and send it.
+            :param page_name: where the task is put back if it is not sent; None = the import page
+            :param text: the task as edited, to be put back """
+        page_name = page_name or self._get_page().name
+        key = task.get("_pending") or self.pending.add(page_name, text)
+        self.pending.queue(key, page_name, text, task)
+        self.show_queued()
+        self.submit_queued(claim=True)
 
-        # noinspection PyBroadException
-        try:
-            source = task.get("_list_id") or self.primary_list_id
-            target = task.get("_target_list_id") or source
-            if "id" in task:
-                if target != source:
-                    service.tasks().move(tasklist=source, task=task["id"], destinationTasklist=target) \
-                        .execute(num_retries=RETRIES)
-                service.tasks().patch(tasklist=target, task=task["id"], body=body).execute(num_retries=RETRIES)
-                self.info("Task '{}' updated.".format(task["title"]))
-            else:
-                service.tasks().insert(tasklist=target, body=body).execute(num_retries=RETRIES)
-                self.info("Task '{}' created.".format(task["title"]))
-        except LookupError as e:
-            self.error("Cannot submit the task", e)
-            return False
-        except Exception as e:
-            self.error("Error in communication while submitting", e, quiet_offline=False)  # the task would be lost
-            return False
-        return True
+    def submit_queued(self, claim=False):
+        """ Queue the job sending the queued tasks (main thread). Only a window does: a headless run (cron)
+            alongside it would send them twice. Not a named job: an entry queued just as a running job finishes
+            would wait for the next import. Two jobs at once do not send a task twice (see PendingTasks.claim).
+            :param claim: Run the OAuth flow if write access is not granted yet – the user has just confirmed
+                          the dialog, not when it is sent automatically. """
+        if self.worker and self.pending.queued():
+            self.background(lambda: self._submit_queued(claim))
+
+    def _submit_queued(self, claim=False):
+        """ Send the queued tasks, the oldest first. One that fails for no connection, a timeout or a 5xx/429 answer
+            stays queued and stops the rest (they would fail too), quietly – the window title shows how many wait.
+            One that Google refuses for good is reported and put back to its page. """
+        if not self.connected():
+            return
+        tried = set()
+        while True:  # read again: the user may confirm another task meanwhile
+            entries = {k: v for k, v in self.pending.queued().items() if k not in tried}
+            if not entries:
+                return
+            key, entry = next(iter(entries.items()))
+            tried.add(key)
+            if not self.pending.claim(key):  # being put back or sent by another job
+                continue
+            title = entry["task"].get("title")
+            try:
+                try:
+                    self.submit_task(entry["task"], claim=claim)
+                except Exception as e:
+                    if is_transient_error(e):
+                        self.pending.set_error(key, str(e))
+                        if is_offline_error(e):
+                            self.error(f"Task '{title}' stays queued", e)  # quiet, sets the offline state
+                        else:
+                            logger.warning("[Googletasks] Task '%s' stays queued: %s", title, e)
+                        return
+                    self.error(f"Cannot submit the task '{title}', it goes back to the page {entry['page']}", e)
+                    if not on_main(self.put_back_task, entry["page"], entry["text"]):
+                        self.pending.unqueue(key, str(e))
+                        continue
+                self.pending.remove(key)
+            finally:
+                self.pending.release(key)
+                self.show_queued()
+
+    def put_back_queued(self, keys):
+        """ Put the queued tasks back to their pages, out of the queue (main thread; the user expects to be offline
+            for long). :return: the number of those not put back: being sent right now, or the notebook busy. """
+        failed = 0
+        for key in keys:
+            entry = self.pending.waiting().get(key)
+            if not entry or not self.pending.claim(key):
+                failed += 1
+                continue
+            try:
+                if self.put_back_task(entry["page"], entry["text"], "Queued task put back"):
+                    self.pending.remove(key)
+                else:
+                    failed += 1
+            finally:
+                self.pending.release(key)
+        self.show_queued()
+        return failed
+
+    def show_queued(self):
+        """ Show the number of the tasks waiting (queued, or not put back yet) in the window title (any thread). """
+        if self.worker:
+            on_main(self.worker.set_queued, len(self.pending.waiting()))
 
     @staticmethod
     def get_time(add_days=0, mode=None, from_string=None, use_date=None, past_dates=True):
@@ -1469,6 +1606,8 @@ class GoogletasksController:
         logger.info("[Googletasks] %s", "Offline, Google cannot be reached" if offline else "Online again")
         if self.worker:
             on_main(self.worker.set_offline, offline)
+            if not offline:
+                on_main(self.submit_queued)
 
     def connected(self):
         """ False if the system has no network at all: a job then skips quietly, instead of asking Google
@@ -1963,6 +2102,7 @@ class GoogletasksController:
             Without network, neither asks Google. """
         before = self.page_tasks()  # see queue_sync
         imported = [True]
+        self.submit_queued()  # first: an update of a task sent after the import could be imported back as it was
 
         def job():
             if not self.connected():
@@ -2248,16 +2388,24 @@ class Cache:
 
 
 class PendingTasks:
-    """ Journal of the tasks cut from a page (send_as_task) and not back in a page or on the server yet:
-        {key: {"page": page name, "text": wiki markup cut}}. Until the dialog is answered and the submit done,
-        the task lives in memory only, while Zim autosaves the page without it – a power cut would lose it.
-        Synced to disk (fsync) on every change; an entry left by a crash is put back to its page at startup
-        (GoogletasksController.restore_pending_tasks). Its own small file, not the Cache: it is written from
-        the main thread while the worker may hold the cache loaded. """
+    """ Journal of the tasks from the dialog that are not on the server yet: {key: entry}, entry =
+        {"page": page name, "text": wiki markup to put back there, "task": the task to submit, "error": why not sent}.
+        Synced to disk (fsync) on every change. Its own small file, not the Cache: it is written from the main thread
+        while the worker may hold the cache loaded.
+
+        Cut: a task cut from a page (send_as_task) is journaled at once, without "task". Until the dialog is answered
+        it lives in memory only, while Zim autosaves the page without it – a power cut would lose it. An entry left
+        so by a process gone is put back to its page at startup (GoogletasksController.restore_pending_tasks).
+
+        Queued: confirmed in the dialog, the entry gets "task" and the text of the task as edited. It waits until
+        Google can be reached (GoogletasksController.submit_queued), across restarts too; the user expecting to be
+        offline for long puts it back to its page (Tools / Google Tasks / Queued tasks). """
 
     lock = threading.Lock()
     active = set()
-    "keys of the dialogs and submits running in this process, not to be restored"
+    "keys of the dialogs running in this process, not to be restored"
+    busy = set()
+    "keys being sent or put back right now (see claim)"
 
     def __init__(self, path: Path):
         self._path = path
@@ -2271,7 +2419,8 @@ class PendingTasks:
             logger.warning("Cannot read pending tasks %s: %s", self._path, e)
             return {}
         return {k: v for k, v in data.items() if isinstance(v, dict) and isinstance(v.get("page"), str)
-                and isinstance(v.get("text"), str)} if isinstance(data, dict) else {}
+                and isinstance(v.get("text"), str) and isinstance(v.get("task", {}), dict)} \
+            if isinstance(data, dict) else {}
 
     def _write(self, data):
         tmp = self._path.with_name(self._path.name + ".tmp")
@@ -2289,6 +2438,14 @@ class PendingTasks:
         except OSError:
             pass
 
+    def _change(self, key, change):
+        """ Apply change(entry) to the entry, if it is still there. """
+        with self.lock:
+            data = self._read()
+            if key in data:
+                change(data[key])
+                self._write(data)
+
     def add(self, page_name, text):
         """ Journal the `text` cut from the page, return its key (active in this process). """
         key = f"{time():.6f}-{os.getpid()}-{threading.get_ident()}"
@@ -2298,6 +2455,23 @@ class PendingTasks:
             self._write(data)
             self.active.add(key)
         return key
+
+    def queue(self, key, page_name, text, task):
+        """ The dialog is confirmed: the task waits to be sent, `text` is put back to the page if it is not. """
+        with self.lock:
+            data = self._read()
+            data[key] = {"page": page_name, "text": text,
+                         "task": {k: v for k, v in task.items() if k not in ("_pending", "_markup")}}
+            self._write(data)
+            self.active.discard(key)
+
+    def set_error(self, key, error):
+        """ Note why the queued task was not sent (shown in the Queued tasks dialog). """
+        self._change(key, lambda entry: entry.update(error=error))
+
+    def unqueue(self, key, error):
+        """ The task cannot be sent, but could not be put back either: to be put back, not sent. """
+        self._change(key, lambda entry: (entry.pop("task", None), entry.update(error=error)))
 
     def remove(self, key):
         """ The task is safe (back in a page on disk, or on the server). """
@@ -2309,10 +2483,31 @@ class PendingTasks:
                 self._write(data)
             self.active.discard(key)
 
-    def left(self):
-        """ {key: entry} of the tasks journaled by a process gone (a crash, a power cut) """
+    def claim(self, key):
+        """ Take the entry for sending or putting back. False if it is gone or taken already (by another thread):
+            a task put back while it is being sent would end up both in the page and on the server. """
         with self.lock:
-            return {k: v for k, v in self._read().items() if k not in self.active}
+            if key in self.busy or key not in self._read():
+                return False
+            self.busy.add(key)
+            return True
+
+    def release(self, key):
+        with self.lock:
+            self.busy.discard(key)
+
+    def left(self):
+        """ {key: entry} of the tasks cut by a process gone (a crash, a power cut), not queued """
+        return {k: v for k, v in self.waiting().items() if "task" not in v}
+
+    def queued(self):
+        """ {key: entry} of the tasks waiting to be sent, the oldest first """
+        return {k: v for k, v in self.waiting().items() if "task" in v}
+
+    def waiting(self):
+        """ {key: entry} of all but the tasks in a dialog of this process, the oldest first """
+        with self.lock:
+            return {k: v for k, v in sorted(self._read().items()) if k not in self.active}
 
 
 # initial check

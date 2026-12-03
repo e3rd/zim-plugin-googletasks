@@ -141,6 +141,7 @@ def sync(gt, tmp_path):
         c.preferences["tasklist"] = ""
         c.failed = False
         c.cache = gt.Cache(tmp_path / "googletasks.cache")
+        c.pending = gt.PendingTasks(tmp_path / "googletasks.pending")
         c.cache.last_synced = last_synced
         c.cache.save()
         c.service = FakeTasks(gt, **service)

@@ -14,6 +14,7 @@ def make(gt, window=None):
     controller.window = window
     controller.worker = None
     controller.failed = False
+    controller.pending = gt.PendingTasks(gt.Path("/nonexistent/googletasks.pending"))
     return controller
 
 
